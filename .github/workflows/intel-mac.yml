@@ -1,0 +1,79 @@
+name: Intel Mac
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # A real Intel runner, so the tests run natively and not only cross-compile.
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check
+        run: cargo check --bins --workspace --locked
+
+      - name: Test
+        run: cargo test --workspace --exclude plume_gestalt --locked -- --skip fetch_anisette
+
+      - name: Build binaries
+        run: |
+          cargo build --bins --workspace --release --locked
+          mkdir -p dist
+          cp target/release/plumesign dist/plumesign-macos-x86_64
+
+      - name: Create app bundle
+        run: |
+          cp -R package/macos/Ympactor.app dist/Ympactor.app
+          mkdir -p dist/Ympactor.app/Contents/MacOS
+          cp target/release/ympactor dist/Ympactor.app/Contents/MacOS/Ympactor
+          chmod +x dist/Ympactor.app/Contents/MacOS/Ympactor
+          strip dist/Ympactor.app/Contents/MacOS/Ympactor
+          VERSION=$(awk '/\[workspace.package\]/,/^$/' Cargo.toml | sed -nE 's/version *= *"([^"]*)".*/\1/p')
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/Ympactor.app/Contents/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" dist/Ympactor.app/Contents/Info.plist
+
+      # Ad-hoc signature: no certificate or notarization needed.
+      - name: Codesign
+        run: |
+          mkdir -p dist/dmg
+          mv dist/Ympactor.app dist/dmg/
+          codesign --deep --force --options runtime --sign - dist/dmg/Ympactor.app
+          codesign --verify --deep --strict dist/dmg/Ympactor.app
+          lipo -archs dist/dmg/Ympactor.app/Contents/MacOS/Ympactor | grep -qx x86_64
+
+      - name: Create DMG
+        run: |
+          brew install create-dmg
+          create-dmg \
+            --volname Ympactor \
+            --background package/macos/background.png \
+            --window-pos 200 120 \
+            --window-size 660 400 \
+            --icon-size 128 \
+            --icon Ympactor.app 180 205 \
+            --hide-extension Ympactor.app \
+            --app-drop-link 480 205 \
+            dist/Ympactor-macos-x86_64.dmg dist/dmg
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ympactor-macos-x86_64
+          path: |
+            dist/Ympactor-macos-x86_64.dmg
+            dist/plumesign-macos-x86_64
+          if-no-files-found: error
